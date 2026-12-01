@@ -1,9 +1,11 @@
+from unittest.mock import patch
 from uuid import uuid4
 
 from lxml import etree
+from psycopg2.errors import SerializationFailure
 
 from odoo import fields
-from odoo.exceptions import UserError
+from odoo.exceptions import ConcurrencyError, UserError
 from odoo.tests import tagged
 from odoo.tools.safe_eval import safe_eval
 
@@ -173,6 +175,40 @@ class TestPosSri(TestL10nECEdiCommon):
         self.assertFalse(order.account_move)
         self.assertFalse(self.env["account.move"].search([("pos_order_ids", "in", order.ids)]))
         self.assertIn("could not be created", " ".join(order.message_ids.mapped("body")))
+
+    def _fail_after_posting_invoice(self, error):
+        """Make every customer invoice fail with ``error`` once it is posted."""
+        post = self.registry["account.move"]._post
+
+        def _post(moves, *args, **kwargs):
+            posted = post(moves, *args, **kwargs)
+            if any(move.move_type == "out_invoice" for move in moves):
+                raise error
+            return posted
+
+        return patch.object(self.registry["account.move"], "_post", _post)
+
+    def test_unexpected_invoice_error_keeps_the_sale(self):
+        self._setup_edi_company_ec()
+        with self._fail_after_posting_invoice(KeyError("boom")),                 self.assertLogs("odoo.addons.l10n_ec_pos_sri.models.pos_order", "ERROR") as logs:
+            order = self._sync_order(partner=self.partner_dni)
+        self.assertIn("Unexpected error invoicing", logs.output[0])
+        self.assertEqual(order.state, "paid")
+        self.assertEqual(order.amount_paid, order.amount_total)
+        self.assertTrue(order.payment_ids)
+        self.assertTrue(order.to_invoice)
+        self.assertFalse(order.account_move)
+        # The invoice was already posted: the savepoint must have undone it.
+        self.assertFalse(self.env["account.move"].search([("pos_order_ids", "in", order.ids)]))
+        self.assertIn("KeyError: boom", " ".join(order.message_ids.mapped("body")))
+        self.assertIn(order, self.env["pos.order"].search(self._filter_domain("invoice_failed")))
+
+    def test_database_conflict_is_left_to_odoo_to_retry(self):
+        self._setup_edi_company_ec()
+        for error in (SerializationFailure, ConcurrencyError):
+            with self.subTest(error=error.__name__):
+                with self._fail_after_posting_invoice(error()), self.assertRaises(error):
+                    self._sync_order(partner=self.partner_dni)
 
     def test_final_consumer_over_limit_keeps_the_sale(self):
         self._setup_edi_company_ec()
