@@ -1,9 +1,10 @@
 import logging
 
 from markupsafe import Markup
+from psycopg2 import OperationalError
 
 from odoo import models
-from odoo.exceptions import UserError
+from odoo.exceptions import ConcurrencyError, RedirectWarning, UserError
 
 _logger = logging.getLogger(__name__)
 
@@ -59,14 +60,24 @@ class PosOrder(models.Model):
         try:
             with self.env.cr.savepoint():
                 return super()._generate_pos_order_invoice()
-        except UserError as error:
+        except (OperationalError, ConcurrencyError):
+            # Database conflicts: Odoo retries the whole request by itself.
+            raise
+        except Exception as error:
             # The savepoint undid the invoice; the paid sale itself is kept.
+            # Not only UserError: a bug while invoicing must not undo a sale
+            # the customer has already paid for.
+            if not isinstance(error, (UserError, RedirectWarning)):
+                _logger.exception("Unexpected error invoicing POS orders %s", self.ids)
             self.env.invalidate_all()
             self._l10n_ec_report_invoice_error(error)
             return self.env["account.move"]
 
     def _l10n_ec_report_invoice_error(self, error):
         message = str(error.args[0]) if error.args else str(error)
+        if not isinstance(error, (UserError, RedirectWarning)):
+            # A bare "KeyError" text such as "street" says nothing on its own.
+            message = "%s: %s" % (type(error).__name__, message)
         _logger.warning("POS orders %s saved without invoice: %s", self.mapped("name"), message)
         for order in self:
             order.message_post(body=Markup("<p>%s</p><p>%s</p>") % (
