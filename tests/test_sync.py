@@ -1,20 +1,35 @@
 import pytest
 
+from odoo_inventory_sync import cli
 from odoo_inventory_sync.sync import ProductRow, load_rows, sync_products
 
 
 class FakeClient:
     """In-memory stand-in for OdooClient."""
 
-    def __init__(self, products=None, fail_on_sku=None):
+    def __init__(self, products=None, fail_on_sku=None, *, quants=None):
         self.products = products or []
         self.fail_on_sku = fail_on_sku
+        self.quants = quants or []
+        self.stock_reads = []
         self.created = []
         self.written = []
         self.calls = []
         self._next_id = 100
 
+    def authenticate(self):
+        pass
+
     def search_read(self, model, domain, fields, limit=None):
+        if model == "stock.quant":
+            self.stock_reads.append(domain)
+            assert all(operator == "=" for _, operator, _ in domain)
+            return [
+                {field: quant[field] for field in fields}
+                for quant in self.quants
+                if all(quant.get(field, False) == value for field, _, value in domain)
+            ][:limit]
+        assert model == "product.product"
         sku = domain[0][2]
         if sku == self.fail_on_sku:
             raise RuntimeError("boom")
@@ -132,3 +147,80 @@ def test_stock_adjustment_applied_when_location_given():
     quant_values = client.created[1][1]
     assert quant_values["inventory_quantity"] == 12 and quant_values["location_id"] == 8
     assert client.calls[0][1] == "action_apply_inventory"
+
+
+@pytest.fixture
+def stock_client():
+    return FakeClient(
+        [
+            {"id": 7, "default_code": "A1", "name": "Zapato", "list_price": 25.0},
+            {"id": 9, "default_code": "B2", "name": "Bota", "list_price": 18.0},
+        ],
+        quants=[
+            {"product_id": 7, "location_id": 8, "quantity": 6},
+            {"product_id": 7, "location_id": 8, "lot_id": 12, "quantity": 40},
+            {"product_id": 7, "location_id": 8, "package_id": 13, "quantity": 50},
+            {"product_id": 7, "location_id": 8, "owner_id": 14, "quantity": 60},
+            {"product_id": 7, "location_id": 18, "quantity": 10},
+            {"product_id": 9, "location_id": 8, "quantity": 4},
+            {"product_id": 9, "location_id": 18, "quantity": 4},
+        ],
+    )
+
+
+def test_dry_run_records_only_changed_quantities(stock_client):
+    rows = [ProductRow("A1", "Zapato", 25, 10), ProductRow("B2", "Bota", 18, 4)]
+    preview = sync_products(stock_client, rows, dry_run=True, stock_location_id=8)
+    assert preview.unchanged == ["A1", "B2"]
+    assert preview.errors == []
+    assert [(c.sku, c.location_id, c.old_qty, c.new_qty) for c in preview.stock_changes] == [
+        ("A1", 8, 6, 10),
+    ]
+    elsewhere = sync_products(stock_client, rows, dry_run=True, stock_location_id=18)
+    assert elsewhere.stock_changes == [] and elsewhere.errors == []
+    assert stock_client.written == stock_client.created == stock_client.calls == []
+    assert len(stock_client.stock_reads) == 4
+
+
+def test_dry_run_new_products_preview_incoming_nonzero_stock(stock_client):
+    rows = [ProductRow("C3", "Sandalia", 10, 5.5), ProductRow("D4", "Zueco", 20, 0)]
+    result = sync_products(stock_client, rows, dry_run=True, stock_location_id=8)
+    assert result.created == ["C3", "D4"]
+    assert [(c.sku, c.location_id, c.old_qty, c.new_qty) for c in result.stock_changes] == [
+        ("C3", 8, 0, 5.5),
+    ]
+    assert stock_client.written == stock_client.created == stock_client.calls == []
+    assert stock_client.stock_reads == []
+
+
+def test_dry_run_decrease_to_zero_is_a_change(stock_client):
+    rows = [ProductRow("A1", "Zapato", 25, 0)]
+    result = sync_products(stock_client, rows, dry_run=True, stock_location_id=8)
+    assert [(c.old_qty, c.new_qty) for c in result.stock_changes] == [(6, 0)]
+    assert stock_client.written == stock_client.created == stock_client.calls == []
+
+
+def test_cli_dry_run_reports_stock_preview(tmp_path, monkeypatch, capsys, stock_client):
+    monkeypatch.setattr(cli, "load_dotenv", lambda: None)
+    monkeypatch.setattr(cli, "OdooClient", lambda *args, **kwargs: stock_client)
+    for key in cli.ENV_KEYS:
+        monkeypatch.setenv(key, "https://fixture.example.invalid" if key == "ODOO_URL" else "fixture")
+    path = write_csv(tmp_path, "sku,name,price,qty\nA1,Zapato,25,10\nB2,Bota,18,4\n")
+    argv = [str(path), "--dry-run"]
+    assert cli.main(argv + ["--stock-location-id", "8"]) == 0
+    output = capsys.readouterr()
+    assert output.err == ""
+    assert "cambios de stock=1" in output.out
+    assert "A1: stock en ubicación 8: 6.0 -> 10.0" in output.out
+    assert "B2:" not in output.out
+
+    assert cli.main(argv + ["--stock-location-id", "18"]) == 0
+    output = capsys.readouterr()
+    assert "cambios de stock=0" in output.out
+    assert "A1:" not in output.out
+
+    stock_client.stock_reads.clear()
+    assert cli.main(argv) == 0
+    assert "cambios de stock" not in capsys.readouterr().out
+    assert stock_client.stock_reads == []
+    assert stock_client.written == stock_client.created == stock_client.calls == []
