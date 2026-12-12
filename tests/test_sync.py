@@ -1,3 +1,5 @@
+from decimal import Decimal
+
 import pytest
 
 from odoo_inventory_sync import cli
@@ -223,4 +225,20 @@ def test_cli_dry_run_reports_stock_preview(tmp_path, monkeypatch, capsys, stock_
     assert cli.main(argv) == 0
     assert "cambios de stock" not in capsys.readouterr().out
     assert stock_client.stock_reads == []
+    assert stock_client.written == stock_client.created == stock_client.calls == []
+
+
+@pytest.mark.parametrize("target", ["0.3", "0.3000000001"])
+def test_dry_run_compares_fractional_quants_at_source_precision(tmp_path, stock_client, target):
+    stock_client.quants = [
+        {"product_id": 7, "location_id": 8, "quantity": 0.1},
+        {"product_id": 7, "location_id": 8, "quantity": 0.2},
+    ]
+    path = write_csv(tmp_path, f"sku,name,price,qty\nA1,Zapato,25,{target}\n")
+    rows, errors = load_rows(path)
+    assert errors == []
+    preview = sync_products(stock_client, rows, dry_run=True, stock_location_id=8)
+    assert preview.errors == []
+    expected = [] if target == "0.3" else [(Decimal("0.3"), Decimal(target))]
+    assert [(c.old_qty, c.new_qty) for c in preview.stock_changes] == expected
     assert stock_client.written == stock_client.created == stock_client.calls == []

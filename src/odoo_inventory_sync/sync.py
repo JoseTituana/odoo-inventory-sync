@@ -4,6 +4,7 @@ from __future__ import annotations
 import csv
 import math
 from dataclasses import dataclass, field
+from decimal import Decimal
 from pathlib import Path
 from typing import Protocol
 
@@ -29,8 +30,8 @@ class ProductRow:
 class StockChange:
     sku: str
     location_id: int
-    old_qty: float
-    new_qty: float
+    old_qty: Decimal
+    new_qty: Decimal
 
 
 @dataclass
@@ -89,7 +90,7 @@ def load_rows(path: str | Path) -> tuple[list[ProductRow], list[str]]:
     return rows, errors
 
 
-def _current_stock(client: OdooLike, product_id: int, location_id: int) -> float:
+def _current_stock(client: OdooLike, product_id: int, location_id: int) -> Decimal:
     # The CSV adjustment has no lot, package, or owner. Compare its exact target.
     quants = client.search_read(
         "stock.quant",
@@ -102,7 +103,8 @@ def _current_stock(client: OdooLike, product_id: int, location_id: int) -> float
         ],
         ["quantity"],
     )
-    return math.fsum(quant["quantity"] for quant in quants)
+    # Sum the base-10 representations returned by Odoo to avoid phantom deltas.
+    return sum((Decimal(str(quant["quantity"])) for quant in quants), Decimal("0.0"))
 
 
 def _set_stock(client: OdooLike, product_id: int, qty: float, location_id: int) -> None:
@@ -139,7 +141,9 @@ def sync_products(
                     if stock_location_id is not None:
                         _set_stock(client, product_id, row.qty, stock_location_id)
                 elif stock_location_id is not None and row.qty != 0:
-                    result.stock_changes.append(StockChange(row.sku, stock_location_id, 0.0, row.qty))
+                    result.stock_changes.append(
+                        StockChange(row.sku, stock_location_id, Decimal("0.0"), Decimal(str(row.qty)))
+                    )
                 result.created.append(row.sku)
                 continue
 
@@ -160,9 +164,10 @@ def sync_products(
             if stock_location_id is not None:
                 if dry_run:
                     old_qty = _current_stock(client, current["id"], stock_location_id)
-                    if old_qty != row.qty:
+                    new_qty = Decimal(str(row.qty))
+                    if old_qty != new_qty:
                         result.stock_changes.append(
-                            StockChange(row.sku, stock_location_id, old_qty, row.qty)
+                            StockChange(row.sku, stock_location_id, old_qty, new_qty)
                         )
                 else:
                     _set_stock(client, current["id"], row.qty, stock_location_id)
