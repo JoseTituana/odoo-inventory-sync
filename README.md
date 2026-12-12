@@ -112,9 +112,10 @@ odoo-sync examples/products.csv --dry-run                  # columns: sku,name,p
 odoo-sync examples/products.csv --stock-location-id 8
 ```
 
-La simulación del CSV básico con la opción `--stock-location-id N` muestra el número de ajustes de
-stock y las cantidades anterior y propuesta por SKU, sin escribir en Odoo. Compara el stock
-sin lote, paquete ni propietario en esa ubicación exacta. Un SKU nuevo parte de cero.
+With `--dry-run --stock-location-id N`, the simple CSV importer reports the number of stock
+adjustments and the previous and proposed quantities for each affected SKU without writing to
+Odoo. It compares stock without a lot, package, or owner at the exact location. A new SKU
+starts at zero.
 
 Exit codes for every command: `0` success, `1` some rows or models failed, `2` bad configuration or file.
 
