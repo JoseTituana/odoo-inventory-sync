@@ -4,6 +4,7 @@ from __future__ import annotations
 import csv
 import math
 from dataclasses import dataclass, field
+from decimal import Decimal
 from pathlib import Path
 from typing import Protocol
 
@@ -25,18 +26,30 @@ class ProductRow:
     qty: float
 
 
+@dataclass(frozen=True)
+class StockChange:
+    sku: str
+    location_id: int
+    old_qty: Decimal
+    new_qty: Decimal
+
+
 @dataclass
 class SyncResult:
     created: list[str] = field(default_factory=list)
     updated: list[str] = field(default_factory=list)
     unchanged: list[str] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
+    stock_changes: list[StockChange] = field(default_factory=list)
 
-    def summary(self) -> str:
-        return (
+    def summary(self, *, include_stock: bool = False) -> str:
+        message = (
             f"nuevos={len(self.created)} actualizados={len(self.updated)} "
             f"sin cambios={len(self.unchanged)} errores={len(self.errors)}"
         )
+        if include_stock:
+            message += f" cambios de stock={len(self.stock_changes)}"
+        return message
 
 
 def load_rows(path: str | Path) -> tuple[list[ProductRow], list[str]]:
@@ -77,6 +90,23 @@ def load_rows(path: str | Path) -> tuple[list[ProductRow], list[str]]:
     return rows, errors
 
 
+def _current_stock(client: OdooLike, product_id: int, location_id: int) -> Decimal:
+    # The CSV adjustment has no lot, package, or owner. Compare its exact target.
+    quants = client.search_read(
+        "stock.quant",
+        [
+            ["product_id", "=", product_id],
+            ["location_id", "=", location_id],
+            ["lot_id", "=", False],
+            ["package_id", "=", False],
+            ["owner_id", "=", False],
+        ],
+        ["quantity"],
+    )
+    # Sum the base-10 representations returned by Odoo to avoid phantom deltas.
+    return sum((Decimal(str(quant["quantity"])) for quant in quants), Decimal("0.0"))
+
+
 def _set_stock(client: OdooLike, product_id: int, qty: float, location_id: int) -> None:
     """Set on-hand quantity using Odoo's inventory adjustment flow."""
     quant_id = client.create(
@@ -110,6 +140,10 @@ def sync_products(
                     )
                     if stock_location_id is not None:
                         _set_stock(client, product_id, row.qty, stock_location_id)
+                elif stock_location_id is not None and row.qty != 0:
+                    result.stock_changes.append(
+                        StockChange(row.sku, stock_location_id, Decimal("0.0"), Decimal(str(row.qty)))
+                    )
                 result.created.append(row.sku)
                 continue
 
@@ -127,8 +161,16 @@ def sync_products(
             else:
                 result.unchanged.append(row.sku)
 
-            if stock_location_id is not None and not dry_run:
-                _set_stock(client, current["id"], row.qty, stock_location_id)
+            if stock_location_id is not None:
+                if dry_run:
+                    old_qty = _current_stock(client, current["id"], stock_location_id)
+                    new_qty = Decimal(str(row.qty))
+                    if old_qty != new_qty:
+                        result.stock_changes.append(
+                            StockChange(row.sku, stock_location_id, old_qty, new_qty)
+                        )
+                else:
+                    _set_stock(client, current["id"], row.qty, stock_location_id)
         except Exception as error:  # keep going: one bad row must not stop the run
             result.errors.append(f"{row.sku}: {error}")
     return result

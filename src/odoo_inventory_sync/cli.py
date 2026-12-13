@@ -323,7 +323,12 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     prefix = "[simulación] " if args.dry_run else ""
-    print(prefix + result.summary())
+    print(prefix + result.summary(include_stock=args.dry_run and args.stock_location_id is not None))
+    for change in result.stock_changes:
+        print(
+            f"  {change.sku}: stock en ubicación {change.location_id}: "
+            f"{change.old_qty} -> {change.new_qty}"
+        )
     for message in result.errors:
         print(f"error {message}", file=sys.stderr)
     return 1 if (result.errors or csv_errors) else 0
